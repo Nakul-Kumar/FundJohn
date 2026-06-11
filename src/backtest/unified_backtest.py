@@ -216,23 +216,38 @@ def _signal_to_long_short(direction: str) -> int:
     return 0
 
 
+def _apply_round_trip_cost(pnl_pct: float, cost_bps: float) -> float:
+    """Subtract round-trip friction from a percent return.
+
+    ``cost_bps`` is one-way basis points. A filled trade pays entry + exit
+    friction, so 5 bps becomes a 10 bps drag (0.10%). This intentionally lives
+    in the single-trade simulator so promotion metrics cannot accidentally use
+    gross returns while execution uses net returns.
+    """
+    try:
+        return float(pnl_pct) - (2.0 * float(cost_bps or 0.0) / 10_000.0)
+    except Exception:
+        return float(pnl_pct)
+
+
 def simulate_trade(bars: pd.DataFrame, entry_date: pd.Timestamp,
                    direction: int, entry_price: float,
                    stop_loss: float, target_1: float,
-                   max_hold_days: int) -> dict:
-    """Walk forward from entry_date+1, returning the exit dict:
-       {exit_date, exit_price, exit_reason, holding_days, pnl_pct}.
+                   max_hold_days: int,
+                   *, cost_bps: float = 0.0,
+                   same_bar_policy: str = 'adverse') -> dict:
+    """Walk forward from entry_date+1, returning the exit dict.
 
     Long: target hit when high >= target_1; stop when low <= stop_loss.
     Short: target hit when low <= target_1; stop when high >= stop_loss.
-    Bracket is checked at each daily bar in priority: target first, then stop.
-    (Bar-priority bias is a known limitation — the bar's intra-day path isn't
-    available; we use the conservative interpretation that target fires first
-    when both are touched in the same session.)
 
-    If neither fires within max_hold_days → exit at the final day's close.
-    If price data ends before max_hold → exit at the last available close
-    with reason='end_of_data'.
+    When target and stop are both touched inside the same daily bar the
+    intraday path is unknown. The old implementation checked target first,
+    which gave optimistic promotion evidence. Default policy is now
+    ``adverse``: assume the stop fired first. This is deliberately conservative
+    until an intraday path model is available.
+
+    ``cost_bps`` is one-way friction and is subtracted as a round-trip drag.
     """
     bars_future = bars.loc[bars.index > entry_date]
     if bars_future.empty:
@@ -242,23 +257,59 @@ def simulate_trade(bars: pd.DataFrame, entry_date: pd.Timestamp,
     for i, (dt, bar) in enumerate(bars_window.iterrows(), start=1):
         high, low, close = float(bar['high']), float(bar['low']), float(bar['close'])
         if direction > 0:   # long
-            if high >= target_1:
-                pnl = (target_1 - entry_price) / entry_price
-                return {'exit_date': dt, 'exit_price': float(target_1),
-                        'exit_reason': 'target', 'holding_days': i, 'pnl_pct': pnl}
-            if low <= stop_loss:
+            hit_target = high >= target_1
+            hit_stop = low <= stop_loss
+            if hit_target and hit_stop:
+                if same_bar_policy == 'target_first':
+                    pnl = (target_1 - entry_price) / entry_price
+                    return {'exit_date': dt, 'exit_price': float(target_1),
+                            'exit_reason': 'target_same_bar', 'holding_days': i,
+                            'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                            'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
                 pnl = (stop_loss - entry_price) / entry_price
                 return {'exit_date': dt, 'exit_price': float(stop_loss),
-                        'exit_reason': 'stop', 'holding_days': i, 'pnl_pct': pnl}
-        else:               # short
-            if low <= target_1:
-                pnl = (entry_price - target_1) / entry_price
+                        'exit_reason': 'stop_same_bar', 'holding_days': i,
+                        'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                        'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
+            if hit_target:
+                pnl = (target_1 - entry_price) / entry_price
                 return {'exit_date': dt, 'exit_price': float(target_1),
-                        'exit_reason': 'target', 'holding_days': i, 'pnl_pct': pnl}
-            if high >= stop_loss:
+                        'exit_reason': 'target', 'holding_days': i,
+                        'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                        'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
+            if hit_stop:
+                pnl = (stop_loss - entry_price) / entry_price
+                return {'exit_date': dt, 'exit_price': float(stop_loss),
+                        'exit_reason': 'stop', 'holding_days': i,
+                        'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                        'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
+        else:               # short
+            hit_target = low <= target_1
+            hit_stop = high >= stop_loss
+            if hit_target and hit_stop:
+                if same_bar_policy == 'target_first':
+                    pnl = (entry_price - target_1) / entry_price
+                    return {'exit_date': dt, 'exit_price': float(target_1),
+                            'exit_reason': 'target_same_bar', 'holding_days': i,
+                            'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                            'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
                 pnl = (entry_price - stop_loss) / entry_price
                 return {'exit_date': dt, 'exit_price': float(stop_loss),
-                        'exit_reason': 'stop', 'holding_days': i, 'pnl_pct': pnl}
+                        'exit_reason': 'stop_same_bar', 'holding_days': i,
+                        'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                        'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
+            if hit_target:
+                pnl = (entry_price - target_1) / entry_price
+                return {'exit_date': dt, 'exit_price': float(target_1),
+                        'exit_reason': 'target', 'holding_days': i,
+                        'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                        'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
+            if hit_stop:
+                pnl = (entry_price - stop_loss) / entry_price
+                return {'exit_date': dt, 'exit_price': float(stop_loss),
+                        'exit_reason': 'stop', 'holding_days': i,
+                        'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+                        'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
     # Neither fired within max_hold → exit at last close
     last_dt = bars_window.index[-1]
     last_close = float(bars_window.iloc[-1]['close'])
@@ -266,7 +317,9 @@ def simulate_trade(bars: pd.DataFrame, entry_date: pd.Timestamp,
     pnl = pnl_raw if direction > 0 else -pnl_raw
     reason = 'max_hold' if len(bars_window) == max_hold_days else 'end_of_data'
     return {'exit_date': last_dt, 'exit_price': last_close,
-            'exit_reason': reason, 'holding_days': len(bars_window), 'pnl_pct': pnl}
+            'exit_reason': reason, 'holding_days': len(bars_window),
+            'pnl_pct': _apply_round_trip_cost(pnl, cost_bps),
+            'gross_pnl_pct': pnl, 'cost_bps': cost_bps}
 
 
 def _reanchor_bracket(*, ref: float, entry_price: float, direction: int,
@@ -461,6 +514,8 @@ def _per_bar_simulate(
     resolver=None,
     param_override=None,
     max_hold_days: int = DEFAULT_MAX_HOLD_DAYS,
+    cost_bps: float = 0.0,
+    same_bar_policy: str = 'adverse',
 ) -> dict:
     """Single source-of-truth for the per-bar simulation loop.
 
@@ -605,8 +660,11 @@ def _per_bar_simulate(
                 continue
             if direction < 0 and (stop_loss <= entry_price or target_1 >= entry_price):
                 continue
-            exit_info = simulate_trade(ticker_bars, fill_date, direction,
-                                       entry_price, stop_loss, target_1, max_hold_days)
+            exit_info = simulate_trade(
+                ticker_bars, fill_date, direction, entry_price, stop_loss,
+                target_1, max_hold_days, cost_bps=cost_bps,
+                same_bar_policy=same_bar_policy,
+            )
             # Record stop exits in within-run history so future bars'
             # per-ticker cooldown can suppress same-ticker re-fires. Keep
             # the LATEST stop date per ticker.
@@ -628,6 +686,8 @@ def _per_bar_simulate(
                 'exit_reason':    exit_info['exit_reason'],
                 'holding_days':   exit_info['holding_days'],
                 'pnl_pct':        exit_info['pnl_pct'],
+                'gross_pnl_pct':  exit_info.get('gross_pnl_pct', exit_info['pnl_pct']),
+                'cost_bps':       exit_info.get('cost_bps', cost_bps),
                 'entry_regime':   str(regime_state),
                 'signal_stop':    stop_loss,
                 'signal_target':  target_1,
@@ -732,6 +792,8 @@ def run_backtest(strategy_id: str, *,
         resolver=resolver,
         param_override=param_override,
         max_hold_days=max_hold_days,
+        cost_bps=_cost_bps,
+        same_bar_policy='adverse',
     )
     trades         = sim['trades']
     universe_sizes = sim['universe_sizes']
@@ -786,7 +848,9 @@ def run_backtest(strategy_id: str, *,
                 'universe_size':  (round(sum(universe_sizes) / len(universe_sizes), 2)
                                    if resolver is not None and universe_sizes
                                    else len(universe)),
-                'methodology':    'discovery',
+                'methodology':    'discovery_cost_adjusted_adverse_same_bar',
+                'cost_bps':       _cost_bps,
+                'same_bar_policy': 'adverse',
             }),
             None,
         ))
