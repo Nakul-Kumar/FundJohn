@@ -13,8 +13,10 @@ Runtime files:
 Schedule, UTC:
 
 ```cron
-# Frequent paper status during US market hours, weekdays: every 30 min 13:30-20:30 UTC.
-*/30 13-20 * * 1-5 /opt/chappie/workspace/projects/chappie-fund/chappiefund_monitor.py --kind status >> /opt/chappie/workspace/projects/chappie-fund/logs/monitor.log 2>&1
+# Dedicated deep market-open heartbeat: 13:30 UTC / 09:30 ET weekdays.
+30 13 * * 1-5 /opt/chappie/workspace/projects/chappie-fund/chappiefund_monitor.py --kind market_open >> /opt/chappie/workspace/projects/chappie-fund/logs/monitor.log 2>&1
+# Frequent paper status during US market hours, weekdays: every 30 min 14:00-20:30 UTC after open.
+*/30 14-20 * * 1-5 /opt/chappie/workspace/projects/chappie-fund/chappiefund_monitor.py --kind status >> /opt/chappie/workspace/projects/chappie-fund/logs/monitor.log 2>&1
 # Pre-market internet/news scan: 12:45 UTC / 08:45 ET weekdays.
 45 12 * * 1-5 /opt/chappie/workspace/projects/chappie-fund/chappiefund_monitor.py --kind news >> /opt/chappie/workspace/projects/chappie-fund/logs/monitor.log 2>&1
 # Twice-daily report: 12:00 UTC and 00:00 UTC.
